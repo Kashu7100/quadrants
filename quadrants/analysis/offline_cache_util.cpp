@@ -193,6 +193,10 @@ std::string get_hashed_offline_cache_key(const CompileConfig &config,
   hasher.process(kernel_rets_string.begin(), kernel_rets_string.end());
   hasher.process(kernel_body_string.begin(), kernel_body_string.end());
   hasher.process(autodiff_mode.begin(), autodiff_mode.end());
+  if (kernel && !kernel->optix_helper.empty()) {
+    const std::string optix = "optix:" + kernel->optix_helper;
+    hasher.process(optix.begin(), optix.end());
+  }
   hasher.finish();
 
   auto res = picosha2::get_hash_hex_string(hasher);

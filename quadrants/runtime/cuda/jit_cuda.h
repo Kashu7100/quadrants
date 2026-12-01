@@ -1,4 +1,5 @@
 #include <memory>
+#include <unordered_set>
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/DynamicLibrary.h"
@@ -40,9 +41,14 @@ namespace quadrants::lang {
 class JITModuleCUDA : public JITModule {
  private:
   void *module_;
+  // Tasks compiled to OptiX raygen programs, whose PTX is in optix_raygen::get_ptx.
+  std::unordered_set<std::string> optix_raygens_;
 
  public:
-  explicit JITModuleCUDA(void *module);
+  explicit JITModuleCUDA(void *module, std::unordered_set<std::string> optix_raygens = {});
+  bool is_optix_raygen(const std::string &name) const override {
+    return optix_raygens_.count(name) > 0;
+  }
   void *lookup_function(const std::string &name) override;
   void call(const std::string &name,
             const std::vector<void *> &arg_pointers,
@@ -65,6 +71,12 @@ class JITSessionCUDA : public JITSession {
                  llvm::DataLayout data_layout,
                  ProgramImpl *program_impl);
   JITModule *add_module(std::unique_ptr<llvm::Module> M, int max_reg, bool cache = false) override;
+
+ private:
+  // Moves each OptiX raygen entry of `M` into a PTX module of its own (optix_raygen::set_ptx); returns their tasks.
+  std::unordered_set<std::string> split_optix_raygens(std::unique_ptr<llvm::Module> &M);
+
+ public:
   llvm::DataLayout get_data_layout() override;
 
  private:

@@ -46,6 +46,7 @@ _wrap = wrap
 from quadrants.lang import *  # pylint: disable=W0622 # TODO(archibate): It's `quadrants.lang.core` overriding `quadrants.core`
 from quadrants.lang import (
     graph,  # noqa: F401  # the `qd.graph` namespace (do_while / parallel_context / parallel)
+    optix,  # noqa: F401  # the `qd.optix` namespace (OptiX raygen kernels, prototype)
 )
 from quadrants.lang.intrinsics import *
 from quadrants.types.annotations import *

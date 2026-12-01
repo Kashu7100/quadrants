@@ -2,6 +2,7 @@
 
 #include <deque>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "quadrants/codegen/llvm/compiled_kernel_data.h"
@@ -74,6 +75,9 @@ class KernelLauncher : public LLVM::KernelLauncher {
   // matching scheme and the recursive-launch rationale this whole layout is designed around.
   void *persistent_result_buffer_dev_ptr_{nullptr};
   std::size_t persistent_result_buffer_capacity_{0};
+  // Device copy of the RuntimeContext of each OptiX raygen task, the launch parameters (runtime/cuda/optix_raygen.h).
+  std::unordered_map<std::string, void *> optix_params_;
+  void prepare_optix_launch(const std::string &task, LaunchContextBuilder &ctx);
 
  public:
   ~KernelLauncher() override;

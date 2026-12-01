@@ -1,6 +1,7 @@
 // A llvm backend helper
 
 #include "quadrants/runtime/llvm/llvm_context.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
 #include "quadrants/runtime/llvm/amdgpu_libdevice_files.h"
 #include "quadrants/runtime/llvm/amdgpu_shuffle.h"
 #include "quadrants/runtime/llvm/runtime_module_utils.h"
@@ -1085,8 +1086,11 @@ LLVMCompiledKernel QuadrantsLLVMContext::link_compiled_tasks(std::vector<std::un
     add_struct_for_func(runtime_module.get(), tls_size);
   }
   linker.linkInModule(std::move(runtime_module), llvm::Linker::LinkOnlyNeeded | llvm::Linker::OverrideFromSrc);
-  eliminate_unused_functions(mod.get(),
-                             [&](std::string func_name) -> bool { return offloaded_names.count(func_name); });
+  eliminate_unused_functions(mod.get(), [&](std::string func_name) -> bool {
+    // Also keep OptiX raygen entries and their launch parameters (runtime/cuda/optix_raygen.h).
+    return offloaded_names.count(func_name) || starts_with(func_name, optix_raygen::kEntryPrefix) ||
+           func_name == optix_raygen::kParamsName;
+  });
   linked.module = std::move(mod);
   return linked;
 }

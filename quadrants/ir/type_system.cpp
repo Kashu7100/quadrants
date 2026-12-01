@@ -330,6 +330,9 @@ void Operations::init_internals() {
   CUDA_MATCH_SYNC(any, i32);
   CUDA_MATCH_SYNC(all, i32);
   PLAIN_OP(cuda_active_mask, u32, false);
+  // (handle: u64, origin x/y/z, direction x/y/z, tmin, tmax: f32, ray flags: u32) -> f32: optixTrace with one payload
+  // register that starts as tmax and that the closest-hit program sets to the hit distance. OptiX raygen kernels only.
+  PLAIN_OP(optix_trace_f32, f32, false, u64, f32, f32, f32, f32, f32, f32, f32, f32, u32);
   PLAIN_OP(warp_barrier, i32_void, false, u32);
   // (mask: u32, base: u32, offset: i32) -> u32. CUDA fast path for qd.math.fns: lowered to a single PTX `fns.b32`
   // instruction via inline asm in codegen_cuda.cpp (`__nv_fns` is *not* in the slim libdevice.10.bc we ship). Only

@@ -1,4 +1,5 @@
 #include "quadrants/codegen/llvm/codegen_llvm.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
 
 #include <algorithm>
 
@@ -3129,6 +3130,29 @@ void TaskCodeGenLLVM::visit(MatrixInitStmt *stmt) {
   llvm_val[stmt] = vec;
 }
 
+void TaskCodeGenLLVM::emit_optix_raygen(llvm::Function *task) {
+  // The launch parameters: the task's RuntimeContext in the .const space, written by OptiX at launch. A definition
+  // with external linkage, so that OptiX finds it by name and LLVM does not fold its loads.
+  auto *context_type = get_runtime_type("RuntimeContext");
+  auto *params = module->getGlobalVariable(optix_raygen::kParamsName);
+  if (params == nullptr) {
+    params = new llvm::GlobalVariable(*module, context_type, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+                                      llvm::Constant::getNullValue(context_type), optix_raygen::kParamsName, nullptr,
+                                      llvm::GlobalVariable::NotThreadLocal, /*AddressSpace=*/4);
+    params->setAlignment(llvm::MaybeAlign(8));
+  }
+  auto *raygen = llvm::Function::Create(llvm::FunctionType::get(llvm::Type::getVoidTy(*llvm_context), false),
+                                        llvm::Function::ExternalLinkage,
+                                        optix_raygen::kEntryPrefix + task->getName().str(), module.get());
+  raygen->setCallingConv(llvm::CallingConv::PTX_Kernel);
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(*llvm_context, "entry", raygen));
+  b.CreateCall(task, {b.CreateAddrSpaceCast(params, task->getArg(0)->getType())});
+  b.CreateRetVoid();
+  // The task becomes an ordinary function that the raygen calls with the address of the parameters.
+  task->removeParamAttr(0, llvm::Attribute::ByVal);
+  task->setLinkage(llvm::GlobalValue::InternalLinkage);
+}
+
 void TaskCodeGenLLVM::eliminate_unused_functions() {
   QuadrantsLLVMContext::eliminate_unused_functions(module.get(), [&](std::string func_name) {
     for (auto &task : offloaded_tasks) {
@@ -3257,7 +3281,11 @@ LLVMCompiledTask TaskCodeGenLLVM::run_compilation() {
     for (const auto &task : offloaded_tasks) {
       llvm::Function *func = module->getFunction(task.name);
       QD_ASSERT(func);
-      tlctx->mark_function_as_cuda_kernel(func, task.block_dim);
+      if (task.optix_raygen) {
+        emit_optix_raygen(func);
+      } else {
+        tlctx->mark_function_as_cuda_kernel(func, task.block_dim);
+      }
     }
   } else if (compile_config.arch == Arch::amdgpu) {
     for (const auto &task : offloaded_tasks) {

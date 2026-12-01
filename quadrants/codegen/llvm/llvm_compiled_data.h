@@ -132,6 +132,9 @@ class OffloadedTask {
   // at launch to reconstruct nested graph_do_while loops (CUDA native conditional nodes / host fallback). See
   // docs/source/user_guide/graph.md.
   int graph_do_while_level_id{-1};
+  // An OptiX raygen task (runtime/cuda/optix_raygen.h): codegen wraps it in a `__raygen__` entry instead of marking it
+  // as a CUDA kernel. Codegen-time only (not serialised); the launcher asks the JIT module instead.
+  bool optix_raygen{false};
   AdStackSizingInfo ad_stack{};
 
   // Snode IDs this task writes to (read-modify-write counts as a write). Computed at codegen time

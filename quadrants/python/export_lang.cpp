@@ -36,6 +36,7 @@
 
 #if defined(QD_WITH_CUDA)
 #include "quadrants/rhi/cuda/cuda_context.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
 #endif
 
 namespace quadrants {
@@ -666,6 +667,7 @@ void export_lang(nb::module_ &m) {
       ;
 
   nb::class_<Kernel>(m, "KernelCxx")
+      .def_rw("optix_helper", &Kernel::optix_helper)
       .def("no_activate",
            [](Kernel *self, SNode *snode) {
              // TODO(#2193): Also apply to @qd.func?
@@ -1070,6 +1072,16 @@ void export_lang(nb::module_ &m) {
   m.def("get_max_num_indices", [] { return quadrants_max_num_indices; });
   m.def("test_threading", test_threading);
   m.def("is_extension_supported", is_extension_supported);
+
+#if defined(QD_WITH_CUDA)
+  // OptiX raygen kernels (runtime/cuda/optix_raygen.h).
+  m.attr("optix_params_name") = optix_raygen::kParamsName;
+  m.def("optix_raygen_ptx", [](const std::string &entry) { return optix_raygen::get_ptx(entry); });
+  m.def("optix_last_launch", []() {
+    auto launch = optix_raygen::last_launch();
+    return nb::make_tuple(launch.entry, launch.params, launch.params_size);
+  });
+#endif
 
   m.def("query_int64", [](const std::string &key) -> int64_t {
     if (key == "cuda_compute_capability") {

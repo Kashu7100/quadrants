@@ -2,6 +2,11 @@
 #include <random>
 
 #include "quadrants/runtime/cuda/jit_cuda.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/IR/Instructions.h"
+#include <unordered_map>
 #include "quadrants/runtime/llvm/llvm_context.h"
 #include "quadrants/codegen/ir_dump.h"
 #include "quadrants/util/environ_config.h"
@@ -32,7 +37,8 @@ std::string moduleToDumpName(llvm::Module *const M) {
   return M->getName().str();
 }
 
-JITModuleCUDA::JITModuleCUDA(void *module) : module_(module) {
+JITModuleCUDA::JITModuleCUDA(void *module, std::unordered_set<std::string> optix_raygens)
+    : module_(module), optix_raygens_(std::move(optix_raygens)) {
 }
 
 void *JITModuleCUDA::lookup_function(const std::string &name) {
@@ -112,6 +118,7 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
     }
   }
 
+  auto optix_raygens = split_optix_raygens(M);
   auto ptx = compile_module_to_ptx(M);
   if (this->config_.print_kernel_asm) {
     static FileSequenceWriter writer("quadrants_kernel_nvptx_{:04d}.ptx", "module NVPTX");
@@ -175,8 +182,114 @@ JITModule *JITSessionCUDA::add_module(std::unique_ptr<llvm::Module> M, int max_r
   CUDADriver::get_instance().module_load_data_ex(&cuda_module, ptx.c_str(), num_options, options, option_values);
   QD_TRACE("CUDA module load time : {}ms", (Time::get_time() - t) * 1000);
   // cudaModules.push_back(cudaModule);
-  modules.push_back(std::make_unique<JITModuleCUDA>(cuda_module));
+  modules.push_back(std::make_unique<JITModuleCUDA>(cuda_module, std::move(optix_raygens)));
   return modules.back().get();
+}
+
+namespace {
+
+// LLVM 22's NVPTX backend holds f32 / f64 values in untyped .b32 / .b64 registers and hands those to inline asm for an
+// "f" / "d" operand, while OptiX's PTX reader wants .f32 / .f64 registers for the float operands of its intrinsics
+// (`_optix_trace_typed_32` rejects a .b32 origin). Rewrites every inline asm with such operands to move them through
+// typed registers declared in a scope of its own: { .reg .f32 %qdf<n>; mov.b32 %qdf<k>, $k; <asm on %qdf<k>> }, and
+// the reverse move after it for an output.
+void retype_float_asm_operands(llvm::Module &module) {
+  for (auto &f : module) {
+    for (auto &bb : f) {
+      for (auto &inst : bb) {
+        auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+        auto *asm_ = call ? llvm::dyn_cast<llvm::InlineAsm>(call->getCalledOperand()) : nullptr;
+        if (asm_ == nullptr) {
+          continue;
+        }
+        // Operand k of the asm string is constraint k, skipping clobbers. Its register type, for float operands.
+        std::unordered_map<int, std::pair<std::string, bool>> floats;  // operand -> (".f32" / ".f64", is output)
+        int operand = 0;
+        for (const auto &info : asm_->ParseConstraints()) {
+          if (info.Type == llvm::InlineAsm::isClobber) {
+            continue;
+          }
+          if (!info.Codes.empty() && (info.Codes[0] == "f" || info.Codes[0] == "d")) {
+            floats[operand] = {info.Codes[0] == "f" ? ".f32" : ".f64", info.Type == llvm::InlineAsm::isOutput};
+          }
+          operand++;
+        }
+        if (floats.empty()) {
+          continue;
+        }
+        const std::string text = asm_->getAsmString().str();
+        std::string body;
+        for (std::size_t i = 0; i < text.size(); i++) {
+          if (text[i] == '$' && i + 1 < text.size() && std::isdigit(text[i + 1])) {
+            std::size_t j = i + 1;
+            while (j < text.size() && std::isdigit(text[j])) {
+              j++;
+            }
+            int k = std::stoi(text.substr(i + 1, j - i - 1));
+            body += floats.count(k) ? fmt::format("%qd{}_{}", floats[k].first.substr(1), k) : text.substr(i, j - i);
+            i = j - 1;
+          } else {
+            body += text[i];
+            if (text[i] == '$' && i + 1 < text.size() && text[i + 1] == '$') {
+              body += text[++i];
+            }
+          }
+        }
+        std::string before = "{\n\t", after;
+        for (const auto &[k, type_output] : floats) {
+          const auto &[type, output] = type_output;
+          const std::string reg = fmt::format("%qd{}_{}", type.substr(1), k);
+          const std::string bits = type == ".f32" ? "b32" : "b64";
+          before += fmt::format(".reg {} {};\n\t", type, reg);
+          if (output) {
+            after += fmt::format("\n\tmov.{} ${}, {};", bits, k, reg);
+          } else {
+            before += fmt::format("mov.{} {}, ${};\n\t", bits, reg, k);
+          }
+        }
+        call->setCalledOperand(llvm::InlineAsm::get(asm_->getFunctionType(), before + body + after + "\n\t}",
+                                                    asm_->getConstraintString(), asm_->hasSideEffects(),
+                                                    asm_->isAlignStack(), asm_->getDialect()));
+      }
+    }
+  }
+}
+
+}  // namespace
+
+std::unordered_set<std::string> JITSessionCUDA::split_optix_raygens(std::unique_ptr<llvm::Module> &M) {
+  std::vector<std::string> entries;
+  for (auto &f : *M) {
+    if (!f.isDeclaration() && starts_with(f.getName().str(), optix_raygen::kEntryPrefix)) {
+      entries.push_back(f.getName().str());
+    }
+  }
+  std::unordered_set<std::string> tasks;
+  if (entries.empty()) {
+    return tasks;
+  }
+  for (auto &g : M->globals()) {
+    QD_ERROR_IF(g.getAddressSpace() == 3, "An OptiX raygen kernel cannot use shared memory ({})", g.getName().str());
+  }
+  for (const auto &entry : entries) {
+    // The raygen's module: this module without its other kernels and their launch bounds.
+    auto raygen_module = llvm::CloneModule(*M);
+    if (auto *annotations = raygen_module->getNamedMetadata("nvvm.annotations")) {
+      raygen_module->eraseNamedMetadata(annotations);
+    }
+    for (auto &f : *raygen_module) {
+      if (f.getCallingConv() == llvm::CallingConv::PTX_Kernel && f.getName() != entry && !f.isDeclaration()) {
+        // An ordinary internal function now, which the optimizer drops.
+        f.setCallingConv(llvm::CallingConv::C);
+        f.setLinkage(llvm::GlobalValue::InternalLinkage);
+      }
+    }
+    retype_float_asm_operands(*raygen_module);
+    optix_raygen::set_ptx(entry, compile_module_to_ptx(raygen_module));
+    M->getFunction(entry)->eraseFromParent();
+    tasks.insert(entry.substr(std::string(optix_raygen::kEntryPrefix).size()));
+  }
+  return tasks;
 }
 
 llvm::DataLayout JITSessionCUDA::get_data_layout() {

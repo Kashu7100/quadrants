@@ -2,6 +2,7 @@
 
 #include "quadrants/runtime/cuda/kernel_launcher.h"
 #include "quadrants/runtime/cuda/cuda_utils.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
 #include "quadrants/rhi/cuda/cuda_context.h"
 #include "quadrants/rhi/cuda/cuda_driver.h"
 #include "quadrants/rhi/cuda/cuda_stream_pin.h"
@@ -180,7 +181,11 @@ void KernelLauncher::launch_offloaded_tasks(LaunchContextBuilder &ctx,
   auto *active_stream = CUDAContext::get_instance().get_stream();
   for (size_t i = 0; i < offloaded_tasks.size();) {
     const auto &task = offloaded_tasks[i];
-    if (task.stream_parallel_group_id == 0) {
+    if (task.stream_parallel_group_id == 0 && cuda_module->is_optix_raygen(task.name)) {
+      // The caller launches it through OptiX after this launch returns, on the same stream.
+      prepare_optix_launch(task.name, ctx);
+      i++;
+    } else if (task.stream_parallel_group_id == 0) {
       int effective_grid_dim = prepare_task(i, task);
       QD_TRACE("Launching kernel {}<<<{}, {}>>>", task.name, effective_grid_dim, task.block_dim);
       cuda_module->launch(task.name, effective_grid_dim, task.block_dim, task.dynamic_shared_array_bytes,
@@ -575,7 +580,23 @@ void KernelLauncher::launch_llvm_kernel(Handle handle, LaunchContextBuilder &ctx
   }
 }
 
+void KernelLauncher::prepare_optix_launch(const std::string &task, LaunchContextBuilder &ctx) {
+  // The RuntimeContext as the task would have received it (device arg buffer, runtime), copied on the active stream
+  // so that the OptiX launch queued after it on that stream reads this call's arguments.
+  void *&params = optix_params_[task];
+  if (params == nullptr) {
+    CUDADriver::get_instance().malloc_async(&params, sizeof(RuntimeContext), nullptr);
+  }
+  CUDADriver::get_instance().memcpy_host_to_device_async(params, &ctx.get_context(), sizeof(RuntimeContext),
+                                                         CUDAContext::get_instance().get_stream());
+  optix_raygen::set_last_launch(
+      {optix_raygen::kEntryPrefix + task, reinterpret_cast<std::uint64_t>(params), sizeof(RuntimeContext)});
+}
+
 KernelLauncher::~KernelLauncher() {
+  for (auto &[task, params] : optix_params_) {
+    CUDADriver::get_instance().mem_free_async(params, nullptr);
+  }
   // Free per-handle and launcher-global persistent scratch. `mem_free_async` queues behind any in-flight kernel
   // reads on the default stream, so the bytes stay valid until the launcher actually goes away.
   for (auto &launcher_ctx : contexts_) {

@@ -18,6 +18,10 @@ class QD_DLL_EXPORT Kernel : public Callable {
 
   bool is_accessor{false};
 
+  // Path of the OptiX helper bitcode (python/quadrants/lang/optix_helper.cu, compiled by the user). Non-empty: the
+  // kernel's range-for task compiles to an OptiX raygen program (runtime/cuda/optix_raygen.h). CUDA only.
+  std::string optix_helper;
+
   Kernel(Program &program,
          const std::function<void()> &func,
          const std::string &name = "",

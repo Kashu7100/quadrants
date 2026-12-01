@@ -88,6 +88,12 @@ class JITModule {
 
   virtual bool direct_dispatch() const = 0;
 
+  // Whether the task `name` was compiled to an OptiX raygen program (runtime/cuda/optix_raygen.h) rather than to a
+  // kernel of this module.
+  virtual bool is_optix_raygen(const std::string &name) const {
+    return false;
+  }
+
   virtual ~JITModule() {
   }
 };

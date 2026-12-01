@@ -227,6 +227,9 @@ class TaskCodeGenLLVM : public IRVisitor, public LLVMModuleBuilder {
 
   void eliminate_unused_functions();
 
+  // Wraps the task function `task` in an OptiX raygen entry (runtime/cuda/optix_raygen.h).
+  void emit_optix_raygen(llvm::Function *task);
+
   /**
    * @brief Runs the codegen and produces the compiled result.
    *

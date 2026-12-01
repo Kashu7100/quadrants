@@ -161,6 +161,7 @@ def _kernel_impl(
     verbose: bool = False,
     graph: bool = False,
     checkpoints: bool = False,
+    optix: bool = False,
 ) -> QuadrantsCallable:
     # Can decorators determine if a function is being defined inside a class?
     # https://stackoverflow.com/a/8793684/12003165
@@ -171,6 +172,7 @@ def _kernel_impl(
     primal = Kernel(_func, autodiff_mode=_NONE, _is_classkernel=is_classkernel)
     adjoint = Kernel(_func, autodiff_mode=_REVERSE, _is_classkernel=is_classkernel)
     primal.use_graph = graph
+    primal.optix = optix
     primal.use_checkpoints = checkpoints
     adjoint.use_checkpoints = checkpoints
     # Having |primal| contains |grad| makes the tape work.
@@ -236,6 +238,7 @@ def kernel(
     fastcache: bool = False,
     graph: bool = False,
     checkpoints: bool = False,
+    optix: bool = False,
 ):
     """
     Marks a function as a Quadrants kernel.
@@ -256,6 +259,8 @@ def kernel(
             ``with qd.checkpoint(cp_id, yield_on=flag):`` blocks in the kernel body become pause points the host can
             resume from via ``kernel.resume(from_checkpoint=cp_id)``. Requires ``graph=True``.
             ``qd.checkpoint(...)`` in the body is rejected unless this flag is set.
+        optix: If True (CUDA, prototype), the kernel's top-level range-for loop compiles to an OptiX ray-generation
+            program, which the caller launches through its own OptiX pipeline (see ``qd.optix``).
 
     Example::
 
@@ -280,7 +285,11 @@ def kernel(
                 f"@qd.kernel({fn.__name__!r}, checkpoints=True) requires graph=True; "
                 "the checkpoint resume model is only meaningful for graph kernels."
             )
-        wrapped = _kernel_impl(fn, level_of_class_stackframe=level, graph=graph, checkpoints=checkpoints)
+        if optix and graph:
+            raise QuadrantsSyntaxError(f"@qd.kernel({fn.__name__!r}, optix=True) cannot be a graph kernel")
+        wrapped = _kernel_impl(
+            fn, level_of_class_stackframe=level, graph=graph, checkpoints=checkpoints, optix=optix
+        )
         wrapped.is_pure = pure is not None and pure or fastcache
         if pure is not None:
             _warnings.warn_once(

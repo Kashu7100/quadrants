@@ -74,6 +74,8 @@ PER_INTERNAL_OP(cuda_shfl_xor_sync_i32)
 PER_INTERNAL_OP(cuda_match_any_sync_i32)
 PER_INTERNAL_OP(cuda_match_all_sync_i32)
 PER_INTERNAL_OP(cuda_active_mask)
+// OptiX raygen kernels only (runtime/cuda/optix_raygen.h): defined in the user's OptiX helper bitcode.
+PER_INTERNAL_OP(optix_trace_f32)
 // Find-n-th-set-bit fast path for qd.math.fns, lowered to a single PTX `fns.b32` instruction via inline asm
 // (`__nv_fns` is *not* in the slim libdevice.10.bc we ship). The portable / non-CUDA implementation lives in
 // Python (`_fns_portable` in python/quadrants/math/mathimpl.py) and is a 32-iteration linear scan over bit

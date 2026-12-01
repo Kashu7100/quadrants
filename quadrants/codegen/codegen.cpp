@@ -62,6 +62,15 @@ LLVMCompiledKernel KernelCodeGen::compile_kernel_to_module() {
   QD_ASSERT(block);
 
   auto &offloads = block->statements;
+  if (!kernel->optix_helper.empty()) {
+    // An OptiX raygen kernel (runtime/cuda/optix_raygen.h): one range-for, which becomes the raygen. Checked here
+    // because each task compiles on its own.
+    int range_fors = 0;
+    for (auto &offload : offloads) {
+      range_fors += offload->as<OffloadedStmt>()->task_type == OffloadedStmt::TaskType::range_for;
+    }
+    QD_ERROR_IF(range_fors > 1, "An OptiX raygen kernel holds one top-level range-for loop, not {}", range_fors);
+  }
   std::vector<std::unique_ptr<LLVMCompiledTask>> data(offloads.size());
   for (int i = 0; i < offloads.size(); i++) {
     // Record each task's kernel-wide index (clone() carries it onto the per-task copy below). Each task is then

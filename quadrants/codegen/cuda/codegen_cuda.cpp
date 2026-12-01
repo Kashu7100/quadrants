@@ -19,6 +19,9 @@
 #include "quadrants/ir/analysis.h"
 #include "quadrants/ir/transforms.h"
 #include "quadrants/codegen/codegen_utils.h"
+#include "quadrants/runtime/cuda/optix_raygen.h"
+#include "quadrants/runtime/llvm/llvm_context.h"
+#include "llvm/Linker/Linker.h"
 
 namespace quadrants::lang {
 
@@ -453,7 +456,65 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
     create_naive_range_for(for_stmt);
   }
 
+  // Whether this kernel compiles its range-for task to an OptiX raygen program (runtime/cuda/optix_raygen.h).
+  bool optix() const {
+    return kernel != nullptr && !kernel->optix_helper.empty();
+  }
+
+  // Links the user's OptiX helper bitcode into the task module once; it defines `optix_launch_index_x` and the
+  // `optix_*` internal ops. Its module flags (nvvm-reflect-ftz, SDK version) are dropped so that quadrants' own apply.
+  void link_optix_helper() {
+    const std::string &path = kernel->optix_helper;
+    if (linked_modules.count(path)) {
+      return;
+    }
+    linked_modules.insert(path);
+    auto helper = module_from_bitcode_file(path, llvm_context);
+    QD_ERROR_IF(!helper, "Cannot read the OptiX helper bitcode {}", path);
+    if (auto *flags = helper->getModuleFlagsMetadata()) {
+      helper->eraseNamedMetadata(flags);
+    }
+    helper->setTargetTriple(module->getTargetTriple());
+    helper->setDataLayout(module->getDataLayout());
+    QD_ERROR_IF(llvm::Linker::linkModules(*module, std::move(helper)), "Cannot link the OptiX helper bitcode {}", path);
+  }
+
+  // The OptiX form of a range-for: one launch index per iteration, index = launch index x + begin, nothing at or past
+  // end. No thread-local storage (the loop's reductions would need a grid-wide epilogue).
+  void create_optix_range_for(OffloadedStmt *stmt) {
+    QD_ERROR_IF(stmt->tls_prologue || stmt->tls_epilogue,
+                "An OptiX raygen loop cannot hold thread-local reductions (tls prologue/epilogue)");
+    link_optix_helper();
+    llvm::Function *body;
+    {
+      auto guard = get_function_creation_guard({llvm::PointerType::get(get_runtime_type("RuntimeContext"), 0),
+                                                get_tls_buffer_type(), tlctx->get_data_type<int>()});
+      auto loop_var = create_entry_block_alloca(PrimitiveType::i32);
+      loop_vars_llvm[stmt].push_back(loop_var);
+      builder->CreateStore(get_arg(2), loop_var);
+      stmt->body->accept(this);
+      body = guard.body;
+    }
+    auto [begin, end] = get_range_for_bounds(stmt);
+    auto *i32 = llvm::Type::getInt32Ty(*llvm_context);
+    auto index_fn = module->getOrInsertFunction("optix_launch_index_x", llvm::FunctionType::get(i32, {}, false));
+    auto *index = builder->CreateAdd(builder->CreateCall(index_fn), begin);
+    auto *in_range = llvm::BasicBlock::Create(*llvm_context, "optix_in_range", func);
+    auto *done = llvm::BasicBlock::Create(*llvm_context, "optix_done", func);
+    builder->CreateCondBr(builder->CreateICmpSLT(index, end), in_range, done);
+    builder->SetInsertPoint(in_range);
+    builder->CreateCall(body, {get_arg(0), llvm::ConstantPointerNull::get(llvm::PointerType::get(*llvm_context, 0)),
+                               index});
+    builder->CreateBr(done);
+    builder->SetInsertPoint(done);
+    current_task->optix_raygen = true;
+  }
+
   void create_offload_range_for(OffloadedStmt *stmt) override {
+    if (optix()) {
+      create_optix_range_for(stmt);
+      return;
+    }
     auto tls_prologue = create_xlogue(stmt->tls_prologue);
 
     llvm::Function *body;
@@ -617,6 +678,13 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
   void visit(OffloadedStmt *stmt) override {
+    if (optix()) {
+      using T = OffloadedStmt::TaskType;
+      QD_ERROR_IF(stmt->bls_size > 0, "An OptiX raygen kernel cannot use block-local storage (shared memory)");
+      QD_ERROR_IF(stmt->task_type != T::serial && stmt->task_type != T::range_for,
+                  "An OptiX raygen kernel holds range-for loops and serial code only, not a {} task",
+                  stmt->task_name());
+    }
     if (stmt->bls_size > 0)
       create_bls_buffer(stmt);
 #if defined(QD_WITH_CUDA)
@@ -765,6 +833,25 @@ class TaskCodeGenCUDA : public TaskCodeGenLLVM {
   }
 
   void visit(InternalFuncStmt *stmt) override {
+    if (starts_with(stmt->func_name, "optix_")) {
+      // Defined in the helper bitcode: declared here with the op's types, resolved by linking the helper.
+      QD_ERROR_IF(!optix(), "{} needs a kernel compiled with @qd.kernel(optix=True)", stmt->func_name);
+      link_optix_helper();
+      std::vector<llvm::Value *> args;
+      std::vector<llvm::Type *> types;
+      for (auto *arg : stmt->args) {
+        args.push_back(llvm_val[arg]);
+        types.push_back(llvm_val[arg]->getType());
+      }
+      auto fn = module->getOrInsertFunction(
+          stmt->func_name, llvm::FunctionType::get(tlctx->get_data_type(stmt->ret_type), types, false));
+      llvm_val[stmt] = builder->CreateCall(fn, args);
+      return;
+    }
+    if (optix() && (starts_with(stmt->func_name, "block_") || starts_with(stmt->func_name, "subgroup") ||
+                    starts_with(stmt->func_name, "cuda_") || stmt->func_name == "grid_mem_fence")) {
+      QD_ERROR("An OptiX raygen kernel cannot use barriers or warp operations ({})", stmt->func_name);
+    }
     if (stmt->func_name == "subgroupShuffle" || stmt->func_name == "subgroupBroadcast") {
       llvm_val[stmt] = emit_cuda_shuffle(
           /* value=*/llvm_val[stmt->args[0]],
